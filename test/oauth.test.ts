@@ -93,7 +93,7 @@ describe("Protected Resource Metadata (RFC 9728)", () => {
       const res = await fetch(base + p);
       expect(res.status).toBe(200);
       expect(res.headers.get("access-control-allow-origin")).toBe("*");
-      const body = await res.json();
+      const body = (await res.json()) as { scopes_supported: string[] };
       expect(body).toMatchObject({ resource: RESOURCE, authorization_servers: [ISSUER], bearer_methods_supported: ["header"] });
       expect(body.scopes_supported).toEqual(["subtitles:download", "profile:read", "offline_access"]);
     });
