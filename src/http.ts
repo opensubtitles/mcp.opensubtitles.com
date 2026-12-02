@@ -10,6 +10,7 @@ import type { Credentials, FetchFn } from "./api/client.js";
 import { VERSION, type Config } from "./config.js";
 import { llmsTxt } from "./llms.js";
 import { clientId, log, registerSecret } from "./log.js";
+import { calledTools, challenge, metadataPath, missingScopes, protectedResourceMetadata, TokenError, TokenVerifier } from "./oauth.js";
 import { RateLimiter } from "./ratelimit.js";
 import { buildServer } from "./server.js";
 
@@ -112,7 +113,7 @@ function corsHeaders(origin: string | undefined): Record<string, string> {
     Vary: "Origin",
     "Access-Control-Allow-Methods": "GET, POST, DELETE, OPTIONS",
     "Access-Control-Allow-Headers": ALLOW_HEADERS,
-    "Access-Control-Expose-Headers": "Mcp-Session-Id, MCP-Protocol-Version, Retry-After, Deprecation, Sunset, Link",
+    "Access-Control-Expose-Headers": "Mcp-Session-Id, MCP-Protocol-Version, Retry-After, Deprecation, Sunset, Link, WWW-Authenticate",
     "Access-Control-Max-Age": "600",
   };
 }
@@ -149,6 +150,9 @@ export interface HttpServerOptions {
 
 export function createHttpServer({ config, fetch: fetchFn }: HttpServerOptions): { server: Server; close: () => Promise<void> } {
   const limiter = new RateLimiter(config.rateLimitPerMinute);
+  const oauthPath = config.oauth.path;
+  const prmPaths = new Set([metadataPath(config.oauth), "/.well-known/oauth-protected-resource"]);
+  const verifier = new TokenVerifier(config.oauth, fetchFn);
 
   const factory = (authInfo?: AuthInfo) => {
     const extra = (authInfo?.extra ?? {}) as { credentials?: Credentials; protocolHeader?: string };
@@ -227,6 +231,7 @@ export function createHttpServer({ config, fetch: fetchFn }: HttpServerOptions):
             name: "OpenSubtitles MCP Server",
             version: VERSION,
             mcp: `${config.publicUrl}/mcp`,
+            mcp_oauth: config.oauth.resource,
             transport: "streamable-http",
             docs: "https://github.com/opensubtitles/mcp.opensubtitles.com#readme",
             llms_txt: `${config.publicUrl}/llms.txt`,
@@ -235,10 +240,42 @@ export function createHttpServer({ config, fetch: fetchFn }: HttpServerOptions):
         );
       }
 
-      if (!MCP_PATHS.has(path)) return jsonRpcError(res, 404, -32601, "Not found. The MCP endpoint is /mcp.", cors);
+      if (req.method === "GET" && prmPaths.has(path)) {
+        return sendJson(res, 200, protectedResourceMetadata(config.oauth), {
+          "Access-Control-Allow-Origin": "*",
+          "Cache-Control": "public, max-age=3600",
+        });
+      }
 
-      const credentials = credentialsFromHeaders(req);
-      const identity = credentials.apiKey || credentials.token || credentials.username || `ip:${clientIp(req, config.trustProxy)}`;
+      const isOAuth = path === oauthPath;
+      if (!MCP_PATHS.has(path) && !isOAuth) return jsonRpcError(res, 404, -32601, "Not found. The MCP endpoint is /mcp.", cors);
+
+      // /mcp/oauth: an OAuth access token is required; other credential headers are ignored.
+      let credentials: Credentials;
+      if (isOAuth) {
+        const m = header(req, "authorization")?.trim().match(/^Bearer\s+(\S+)$/i);
+        if (!m?.[1]) {
+          return jsonRpcError(res, 401, -32001, "Authorization required: sign in with OpenSubtitles (OAuth).", {
+            ...cors,
+            "WWW-Authenticate": challenge(config.oauth),
+          });
+        }
+        try {
+          credentials = { oauth: await verifier.verify(m[1]) };
+        } catch (err) {
+          const description = err instanceof TokenError ? err.description : "token validation failed";
+          log("info", "oauth token rejected", { event: "oauth.rejected", reason: description });
+          return jsonRpcError(res, 401, -32001, `Invalid access token: ${description}.`, {
+            ...cors,
+            "WWW-Authenticate": challenge(config.oauth, { error: "invalid_token", description }),
+          });
+        }
+      } else {
+        credentials = credentialsFromHeaders(req);
+      }
+      const identity = credentials.oauth
+        ? `oauth:${credentials.oauth.sub}`
+        : credentials.apiKey || credentials.token || credentials.username || `ip:${clientIp(req, config.trustProxy)}`;
       client = clientId(config.logSalt, identity);
 
       const rl = limiter.take(client);
@@ -281,6 +318,17 @@ export function createHttpServer({ config, fetch: fetchFn }: HttpServerOptions):
           parsedBody = JSON.parse(body.toString("utf8"));
         } catch {
           return jsonRpcError(res, 400, -32700, "Parse error: request body is not valid JSON", cors);
+        }
+      }
+      // Step-up: a tool the granted scopes do not cover gets 403 insufficient_scope.
+      if (credentials.oauth) {
+        const missing = missingScopes(credentials.oauth, calledTools(parsedBody));
+        if (missing.length) {
+          const scope = [...new Set([...credentials.oauth.scopes, ...missing])];
+          return jsonRpcError(res, 403, -32001, `Insufficient scope: this needs ${missing.join(", ")}.`, {
+            ...cors,
+            "WWW-Authenticate": challenge(config.oauth, { error: "insufficient_scope", scope }),
+          });
         }
       }
       const request = new Request(new URL(req.url ?? "/mcp", `http://${header(req, "host") ?? "localhost"}`), {

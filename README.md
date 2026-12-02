@@ -1,5 +1,7 @@
 # OpenSubtitles MCP Server
 
+[![mcptry](https://mcptry.com/badge/com.opensubtitles/mcp-server)](https://mcptry.com/servers/com.opensubtitles/mcp-server)
+
 The official [Model Context Protocol](https://modelcontextprotocol.io) server for [OpenSubtitles.com](https://www.opensubtitles.com). It lets AI agents find, inspect and download subtitles for movies and TV episodes in 100+ languages, and returns structured results an agent can reason over.
 
 - **Remote:** `https://mcp.opensubtitles.com/mcp` (Streamable HTTP)
@@ -97,6 +99,7 @@ Credentials are **configuration, never tool arguments**: they never pass through
 
 - **Search** works anonymously (remote: the server's key, rate-limited per client).
 - **Downloads** use *your* account's quota: set your login (a free account is enough; VIP gets more). Your own API key is optional; without one the server's app key is used. Remote downloads with only an `Api-Key` and no login also work, but then count as anonymous.
+- **OAuth (`https://mcp.opensubtitles.com/mcp/oauth`)**: for clients that only support MCP OAuth (claude.ai custom connectors, ChatGPT…). The client opens an opensubtitles.com sign-in; no password is stored in the client. Available once sign-in launches on opensubtitles.com; until then this endpoint answers `401`.
 - `Authorization: Bearer …` from 1.x configs is still accepted as a fallback. `Authorization` is reserved for MCP OAuth, so use the `X-OpenSubtitles-*` headers.
 
 ## Tools
@@ -145,9 +148,10 @@ docker build -t opensubtitles-mcp . && docker run -p 1620:1620 -e OPENSUBTITLES_
 | `TRUST_PROXY` | off | Read the client IP from `CF-Connecting-IP` / `X-Forwarded-For` |
 | `RATE_LIMIT_PER_MINUTE` | `120` | Per client (API key, login or IP), per replica |
 | `MAX_BODY_BYTES` | `1048576` | Request body limit |
+| `OAUTH_ISSUER` / `OAUTH_RESOURCE` | `https://www.opensubtitles.com` / `PUBLIC_URL` + `/mcp/oauth` | Authorization server and canonical URI of the OAuth endpoint |
 | `LOG_LEVEL`, `LOG_SALT` | `info`, … | JSON logs on stderr; client ids are salted hashes |
 
-Endpoints: `POST /mcp`, `GET /health` → `{"status":"ok","version":"2.0.0"}`, `GET /llms.txt`, `GET /`.
+Endpoints: `POST /mcp`, `POST /mcp/oauth` (OAuth), `GET /.well-known/oauth-protected-resource/mcp/oauth`, `GET /health` → `{"status":"ok","version":"2.0.0"}`, `GET /llms.txt`, `GET /`.
 
 Logs are JSON lines (OpenObserve-ready): tool name, duration, status, HTTP status, anonymised client id and W3C trace id. Never arguments, headers, tokens or passwords. Each download also writes an `audit.download` event with a per-client counter.
 
