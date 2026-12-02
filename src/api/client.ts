@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import * as z from "zod/v4";
 import { USER_AGENT } from "../config.js";
 import { log, registerSecret } from "../log.js";
+import { markRevoked, type OAuthGrant } from "../oauth.js";
 import {
   ApiDownload,
   ApiFeature,
@@ -22,6 +23,11 @@ export interface Credentials {
   token?: string;
   username?: string;
   password?: string;
+  /**
+   * A validated MCP OAuth access token (/mcp/oauth). Never sent to the REST API
+   * as a bearer token: it is exchanged for a scoped delegation token instead.
+   */
+  oauth?: OAuthGrant;
 }
 
 export type FetchFn = (input: string | URL, init?: RequestInit) => Promise<Response>;
@@ -54,11 +60,14 @@ interface CachedToken {
 
 /** Login cache shared by all callers of one process, keyed by a hash of the login. */
 const tokenCache = new Map<string, CachedToken>();
+/** Delegation tokens from /oauth/exchange, keyed by the access token's jti (or a hash of it). */
+const delegationCache = new Map<string, CachedToken>();
 export const DEFAULT_API_BASE = "https://api.opensubtitles.com/api/v1";
 const MAX_TOKENS = 5000;
 
 export function clearTokenCache(): void {
   tokenCache.clear();
+  delegationCache.clear();
 }
 
 function jwtExpiry(token: string): number {
@@ -118,11 +127,16 @@ export class OpenSubtitlesClient {
 
   /** True when the caller brought their own key or login (not just the app/server key). */
   get hasUserCredentials(): boolean {
-    return Boolean(this.creds.apiKey || this.creds.token || (this.creds.username && this.creds.password));
+    return Boolean(this.creds.oauth || this.creds.apiKey || this.creds.token || (this.creds.username && this.creds.password));
   }
 
   get canLogin(): boolean {
-    return Boolean(this.creds.token || (this.creds.username && this.creds.password));
+    return Boolean(this.creds.oauth || this.creds.token || (this.creds.username && this.creds.password));
+  }
+
+  /** True on the OAuth endpoint: user-specific calls go through a delegation token. */
+  get isOAuth(): boolean {
+    return Boolean(this.creds.oauth);
   }
 
   private get apiKey(): string {
@@ -152,7 +166,41 @@ export class OpenSubtitlesClient {
   }
 
   /** The caller's JWT and the base URL the API assigned them (VIP users get their own). */
+  private delegationKey(g: OAuthGrant): string {
+    return g.jti ? `jti:${g.jti}` : createHash("sha256").update(g.accessToken).digest("hex");
+  }
+
+  /**
+   * Trades the user's MCP access token for a REST delegation token (scoped,
+   * short-lived, only valid with this server's key). Cached per access token.
+   */
+  private async delegation(g: OAuthGrant, forceRefresh: boolean): Promise<CachedToken> {
+    const key = this.delegationKey(g);
+    const cached = delegationCache.get(key);
+    if (!forceRefresh && cached && cached.expiresAt - Date.now() > 30_000) return cached;
+    let body: unknown;
+    try {
+      body = await this.request("POST", "/oauth/exchange", { body: { access_token: g.accessToken }, auth: false });
+    } catch (err) {
+      delegationCache.delete(key);
+      if (err instanceof ApiError && err.status === 401) markRevoked(g);
+      throw err;
+    }
+    const parsed = ApiLogin.extend({ expires_in: z.number().nullish() }).parse(body);
+    registerSecret(parsed.token);
+    const exp = Math.min(
+      parsed.expires_in ? Date.now() + parsed.expires_in * 1000 : jwtExpiry(parsed.token),
+      jwtExpiry(parsed.token),
+      g.expiresAt,
+    );
+    const entry: CachedToken = { token: parsed.token, baseUrl: this.assignedBase(parsed.base_url), expiresAt: exp };
+    if (delegationCache.size >= MAX_TOKENS) delegationCache.clear();
+    delegationCache.set(key, entry);
+    return entry;
+  }
+
   private async session(forceRefresh = false): Promise<CachedToken | null> {
+    if (this.creds.oauth) return this.delegation(this.creds.oauth, forceRefresh);
     if (this.creds.token) return { token: this.creds.token, baseUrl: null, expiresAt: jwtExpiry(this.creds.token) };
     if (!this.creds.username || !this.creds.password) return null;
     const key = this.loginCacheKey();
@@ -221,9 +269,9 @@ export class OpenSubtitlesClient {
       /* non-JSON error page */
     }
 
-    // A stale token: log in again once.
-    if (res.status === 401 && o.auth && session && !o.retried && !this.creds.token && this.creds.username) {
-      tokenCache.delete(this.loginCacheKey());
+    // A stale token: log in (or exchange) again once.
+    if (res.status === 401 && o.auth && session && !o.retried && (this.creds.oauth || (!this.creds.token && this.creds.username))) {
+      if (!this.creds.oauth) tokenCache.delete(this.loginCacheKey());
       await this.session(true);
       return this.request(method, path, { ...o, retried: true });
     }
@@ -252,6 +300,11 @@ export class OpenSubtitlesClient {
       case 400:
         return new ApiError(`The OpenSubtitles API rejected the request: ${apiMessage}.`, 400);
       case 401:
+        if (this.creds.oauth)
+          return new ApiError(
+            "The OpenSubtitles authorization for this app was revoked or has expired. Reconnect the OpenSubtitles connector in the MCP client to sign in again.",
+            401,
+          );
         return new ApiError(
           path === "/login"
             ? "OpenSubtitles login failed: wrong username or password in the MCP server configuration."
@@ -259,6 +312,11 @@ export class OpenSubtitlesClient {
           401,
         );
       case 403:
+        if (this.creds.oauth && path === "/oauth/exchange")
+          return new ApiError(
+            `OpenSubtitles did not allow this with the current authorization (403): ${apiMessage}. Reconnect the connector and grant the download permission.`,
+            403,
+          );
         return new ApiError(
           `Access denied (403): ${apiMessage}. The API key is invalid or not allowed to use this service; check the key configured in the MCP client (free keys: https://www.opensubtitles.com/consumers).`,
           403,
@@ -283,7 +341,8 @@ export class OpenSubtitlesClient {
   }
 
   async searchSubtitles(params: Params) {
-    const raw = await this.request("GET", "/subtitles", { query: params, auth: this.canLogin });
+    // OAuth: delegation tokens only cover download and user info; search is anonymous.
+    const raw = await this.request("GET", "/subtitles", { query: params, auth: this.canLogin && !this.isOAuth });
     const env = ApiSearchEnvelope.parse(raw);
     const { items, skipped } = parseEach(ApiSubtitle, env.data);
     if (skipped) log("warn", "skipped malformed records", { event: "api.skipped", path: "/subtitles", count: skipped });

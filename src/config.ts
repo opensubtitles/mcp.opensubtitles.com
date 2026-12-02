@@ -1,6 +1,6 @@
 /** Server identity and runtime configuration, read once from the environment. */
 
-export const VERSION = "2.0.3";
+export const VERSION = "2.1.0";
 export const SERVER_NAME = "opensubtitles";
 export const SERVER_TITLE = "OpenSubtitles";
 export const USER_AGENT = `OpenSubtitles MCP Server v${VERSION}`;
@@ -33,6 +33,8 @@ export interface Config {
   maxBodyBytes: number;
   publicUrl: string;
   logSalt: string;
+  /** http only: MCP OAuth (resource server) for the OAuth-protected endpoint. */
+  oauth: { issuer: string; resource: string; path: string; publicUrl: string };
 }
 
 function int(value: string | undefined, fallback: number): number {
@@ -56,6 +58,8 @@ export const DEFAULT_ALLOWED_ORIGINS = [
 ];
 
 export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
+  const publicUrl = (env.PUBLIC_URL?.trim() || "https://mcp.opensubtitles.com").replace(/\/+$/, "");
+  const resource = (env.OAUTH_RESOURCE?.trim() || `${publicUrl}/mcp/oauth`).replace(/\/+$/, "");
   const apiKey = env.OPENSUBTITLES_API_KEY?.trim() || env.OPENSUBTITLES_USER_KEY?.trim() || "";
   return {
     apiBase: (env.OPENSUBTITLES_API_BASE?.trim() || "https://api.opensubtitles.com/api/v1").replace(/\/+$/, ""),
@@ -71,7 +75,13 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     trustProxy: env.TRUST_PROXY === "1" || env.TRUST_PROXY === "true",
     rateLimitPerMinute: int(env.RATE_LIMIT_PER_MINUTE, 120),
     maxBodyBytes: int(env.MAX_BODY_BYTES, 1024 * 1024),
-    publicUrl: (env.PUBLIC_URL?.trim() || "https://mcp.opensubtitles.com").replace(/\/+$/, ""),
+    publicUrl,
     logSalt: env.LOG_SALT || "opensubtitles-mcp",
+    oauth: {
+      issuer: (env.OAUTH_ISSUER?.trim() || "https://www.opensubtitles.com").replace(/\/+$/, ""),
+      resource,
+      path: new URL(resource).pathname,
+      publicUrl,
+    },
   };
 }

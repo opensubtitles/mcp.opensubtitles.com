@@ -5,6 +5,20 @@ All notable changes to the OpenSubtitles MCP Server project will be documented i
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.1.0] - 2026-12-02
+
+### Added
+- **MCP OAuth endpoint `/mcp/oauth`** (resource-server side, MCP Authorization spec). It answers
+  `401` with `WWW-Authenticate: Bearer resource_metadata=…` and publishes Protected Resource
+  Metadata (RFC 9728) at `/.well-known/oauth-protected-resource/mcp/oauth`; the authorization
+  server is `https://www.opensubtitles.com`. Access tokens (JWT) are checked locally against the
+  issuer's JWKS (`iss`, `aud` = `https://mcp.opensubtitles.com/mcp/oauth`, `exp`, scope) and are
+  never passed through: downloads and user info use a scoped delegation token from
+  `/api/v1/oauth/exchange`, cached per token. Missing scope → `403 insufficient_scope` (step-up);
+  a revoked grant → a fresh `401`. Search stays anonymous at the REST API. Sign-in goes live when
+  the opensubtitles.com authorization server launches; `/mcp` is unchanged.
+- Config: `OAUTH_ISSUER`, `OAUTH_RESOURCE`.
+
 ## [2.0.3] - 2026-11-22
 
 ### Changed
